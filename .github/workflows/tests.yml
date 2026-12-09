@@ -1,0 +1,29 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # CI has no GPU. requirements.txt pins the CUDA 12.6 torch build, so CI
+      # installs the same torch version from the CPU index and the rest of the
+      # pins as written.
+      - name: Install dependencies
+        run: |
+          torch_version=$(sed -n 's/^torch==\([0-9.]*\)+cu[0-9]*.*/\1/p' requirements.txt)
+          pip install "torch==${torch_version}" --index-url https://download.pytorch.org/whl/cpu
+          grep -v -e '^torch==' -e '^--extra-index-url' requirements.txt > requirements-ci.txt
+          pip install -r requirements-ci.txt pytest
+
+      - name: Run tests
+        run: pytest
