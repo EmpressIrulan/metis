@@ -1,0 +1,3 @@
+[tool.pytest.ini_options]
+# Lets tests import the metis package from the repo root without installing it.
+pythonpath = ["."]
