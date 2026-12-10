@@ -1,0 +1,55 @@
+import io
+
+import chess
+
+from metis.uci import main
+
+MIDDLEGAME_FEN = "r1bqkb1r/ppp2p1p/2np1np1/4pP2/4P3/2NP4/PPP3PP/R1BQKBNR w KQkq e6 0 6"
+PROMOTION_FEN = "8/P7/8/8/8/8/8/k6K w - - 0 1"
+CHECKMATE_FEN = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3"
+
+
+def run(*commands):
+    stdout = io.StringIO()
+    main(io.StringIO("\n".join(commands) + "\n"), stdout)
+    return stdout.getvalue().splitlines()
+
+
+def bestmove(lines):
+    return next(line.split()[1] for line in lines if line.startswith("bestmove "))
+
+
+def test_handshake():
+    assert run("uci", "isready", "quit") == [
+        "id name metis",
+        "id author metis contributors",
+        "uciok",
+        "readyok",
+    ]
+
+
+def test_opening_move_is_legal():
+    board = chess.Board()
+    board.push_uci("e2e4")
+    board.push_uci("e7e5")
+    move = bestmove(run("position startpos moves e2e4 e7e5", "go", "quit"))
+    assert chess.Move.from_uci(move) in board.legal_moves
+
+
+def test_fen_move_is_legal():
+    board = chess.Board(MIDDLEGAME_FEN)
+    assert board.has_castling_rights(chess.WHITE)
+    assert board.ep_square is not None
+    move = bestmove(run(f"position fen {MIDDLEGAME_FEN}", "go", "quit"))
+    assert chess.Move.from_uci(move) in board.legal_moves
+
+
+def test_promotion_move_is_legal():
+    board = chess.Board(PROMOTION_FEN)
+    assert any(move.promotion for move in board.legal_moves)
+    move = bestmove(run(f"position fen {PROMOTION_FEN}", "go", "quit"))
+    assert chess.Move.from_uci(move) in board.legal_moves
+
+
+def test_checkmate_has_no_move():
+    assert bestmove(run(f"position fen {CHECKMATE_FEN}", "go", "quit")) == "0000"
