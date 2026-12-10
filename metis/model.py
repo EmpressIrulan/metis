@@ -1,9 +1,3 @@
-"""Board encoder and action-value head.
-
-The encoder is kept apart from the head so a best-move head (#16) can sit on
-the same encoder later.
-"""
-
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
