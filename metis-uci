@@ -1,0 +1,17 @@
+#!/bin/sh
+# Launcher a chess GUI can register as an engine. It finds the repo from its
+# own path, so it also works through a symlink.
+set -eu
+
+# A GUI shipped as an AppImage, such as En Croissant, passes on the variables
+# that point at its own bundled Python and libraries, and the venv's Python
+# fails to start with them.
+if [ -n "${APPDIR:-}" ]; then
+    unset PYTHONHOME PYTHONPATH LD_LIBRARY_PATH
+fi
+
+repo=$(dirname "$(readlink -f "$0")")
+venv=${METIS_VENV:-$repo/../.venv}
+
+cd "$repo"
+exec "$venv/bin/python" -m metis.uci
