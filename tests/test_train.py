@@ -9,14 +9,17 @@ import pytest
 import torch
 
 from metis import settings
-from metis.model import ModelConfig, load_net
+from metis.model import ActionValueNet, BestMoveNet, ModelConfig, load_net
 from metis.tokenizer import MOVE_TO_ID, tokenize
 from metis.train import (
     ActionValueDataset,
+    BestMoveDataset,
     ShuffledIndices,
     TrainConfig,
+    find_best_move_file,
     find_shards,
     main,
+    parse_args,
     run_training,
     win_prob_bin,
 )
@@ -55,12 +58,31 @@ def write_bag(path, records):
     return path
 
 
+def write_bc_bag(path, records):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = [string(fen) + move.encode() for fen, move in records]
+    ends, end = [], 0
+    for record in raw:
+        end += len(record)
+        ends.append(end)
+    path.write_bytes(b"".join(raw) + struct.pack(f"<{len(ends)}Q", *ends))
+    return path
+
+
 @pytest.fixture
 def tiny_data(tmp_path):
     train_dir = tmp_path / "train"
     write_bag(train_dir / "action_value-00000-of-00002_data.bag", RECORDS[:2])
     write_bag(train_dir / "action_value-00001-of-00002_data.bag", RECORDS[2:])
     test_file = write_bag(tmp_path / "test.bag", RECORDS[:2])
+    return tmp_path, train_dir, test_file
+
+
+@pytest.fixture
+def tiny_best_move_data(tmp_path):
+    train_dir = tmp_path / "bc_train"
+    write_bc_bag(train_dir / "behavioral_cloning_data.bag", [(fen, move) for fen, move, _ in RECORDS])
+    test_file = write_bc_bag(tmp_path / "bc_test.bag", [(fen, move) for fen, move, _ in RECORDS[:2]])
     return tmp_path, train_dir, test_file
 
 
@@ -126,6 +148,43 @@ def test_find_shards_requires_files(tmp_path):
         find_shards(tmp_path)
 
 
+def test_best_move_dataset(tiny_best_move_data):
+    _, train_dir, _ = tiny_best_move_data
+    path = find_best_move_file(train_dir)
+    assert path.name == "behavioral_cloning_data.bag"
+    dataset = BestMoveDataset([path])
+    assert len(dataset) == len(RECORDS)
+    for i, (fen, move, _) in enumerate(RECORDS):
+        tokens, move_id = dataset[i]
+        assert np.array_equal(tokens, tokenize(fen))
+        assert move_id == MOVE_TO_ID[move]
+    with pytest.raises(IndexError):
+        dataset[len(dataset)]
+    dataset.close()
+    with pytest.raises(FileNotFoundError):
+        find_best_move_file(train_dir / "missing")
+
+
+def test_best_move_net_output_shape():
+    net = BestMoveNet(ModelConfig(dim=8, layers=1, heads=2))
+    assert net(torch.zeros(2, 77, dtype=torch.long)).shape == (2, 1968)
+
+
+def test_parse_args_best_move_defaults(monkeypatch, tmp_path):
+    monkeypatch.setenv("METIS_DATA_DIR", str(tmp_path))
+    _, config, fresh = parse_args(["--task", "best_move", "--checkpoint", str(tmp_path / "ckpt.pt")])
+    assert config.task == "best_move"
+    assert config.test_file == str(tmp_path / "deepmind/test/behavioral_cloning_data.bag")
+    assert not fresh
+
+
+def test_load_legacy_action_value_checkpoint(tmp_path):
+    config = ModelConfig(dim=8, layers=1, heads=2, bins=8)
+    path = tmp_path / "legacy.pt"
+    torch.save({"config": asdict(config), "state_dict": ActionValueNet(config).state_dict()}, path)
+    assert isinstance(load_net(torch.device("cpu"), path), ActionValueNet)
+
+
 def test_train_dir_setting(monkeypatch, tmp_path):
     monkeypatch.delenv("METIS_TRAIN_DIR", raising=False)
     assert settings.train_dir() == settings.REPO_ROOT.parent / "chess-data/deepmind/train"
@@ -168,6 +227,36 @@ def test_checkpoint_resume_and_uci(tiny_data, monkeypatch):
         run_training(other_model, config, torch.device("cpu"))
 
     load_net(torch.device("cpu"), checkpoint_path)
+    monkeypatch.setenv("METIS_CHECKPOINT", str(checkpoint_path))
+    stdout = io.StringIO()
+    uci_main(io.StringIO("uci\nisready\nposition startpos\ngo\nquit\n"), stdout)
+    bestmove = next(line.split()[1] for line in stdout.getvalue().splitlines() if line.startswith("bestmove "))
+    assert chess.Move.from_uci(bestmove) in chess.Board().legal_moves
+
+
+def test_best_move_training_and_uci(tiny_best_move_data, monkeypatch):
+    tmp_path, train_dir, test_file = tiny_best_move_data
+    model_config = ModelConfig(dim=8, layers=1, heads=2, bins=8)
+    config = tiny_config(tmp_path, train_dir, test_file, task="best_move")
+    metrics = run_training(model_config, config, torch.device("cpu"))
+    assert metrics["step"] == 1
+    assert math.isfinite(metrics["eval_loss"])
+    assert 0.0 <= metrics["eval_accuracy"] <= 1.0
+
+    checkpoint_path = tmp_path / "ckpt" / "metis.pt"
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    assert checkpoint["arch"] == "best_move"
+    assert checkpoint["settings"]["train"]["task"] == "best_move"
+    assert checkpoint["settings"]["train_shards"] == [str(find_best_move_file(train_dir))]
+
+    resumed = run_training(
+        model_config,
+        tiny_config(tmp_path, train_dir, test_file, task="best_move", steps=2),
+        torch.device("cpu"),
+    )
+    assert resumed["step"] == 2
+
+    assert isinstance(load_net(torch.device("cpu"), checkpoint_path), BestMoveNet)
     monkeypatch.setenv("METIS_CHECKPOINT", str(checkpoint_path))
     stdout = io.StringIO()
     uci_main(io.StringIO("uci\nisready\nposition startpos\ngo\nquit\n"), stdout)
