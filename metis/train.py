@@ -1,9 +1,12 @@
 """Train the action-value or best-move network on ChessBench data."""
 
 import argparse
+import math
+import re
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +22,41 @@ from metis.tokenizer import MOVE_TO_ID, tokenize
 TASKS = ("action_value", "best_move")
 
 
+def parse_until(value: str) -> tuple[int, int]:
+    """Parse a 24-hour local time in HH:MM format into (hour, minute)."""
+    match = re.fullmatch(r"(\d{2}):(\d{2})", value)
+    if not match:
+        raise ValueError(f"invalid until time {value!r}, expected HH:MM (24-hour)")
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        raise ValueError(f"invalid until time {value!r}, expected HH:MM (24-hour)")
+    return hour, minute
+
+
+def validate_deadline(time_limit: float | None, until: str | None) -> None:
+    if time_limit is not None and until is not None:
+        raise ValueError("time_limit and until are mutually exclusive")
+    if time_limit is not None and (not math.isfinite(time_limit) or time_limit <= 0):
+        raise ValueError("time_limit must be a positive number of seconds")
+    if until is not None:
+        parse_until(until)
+
+
+def resolve_deadline(config: "TrainConfig") -> float | None:
+    """Epoch timestamp when training should stop, or None without a deadline."""
+    if config.time_limit is None and config.until is None:
+        return None
+    now = time.time()
+    if config.time_limit is not None:
+        return now + config.time_limit
+    hour, minute = parse_until(config.until)
+    current = datetime.fromtimestamp(now)
+    deadline = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if deadline <= current:
+        deadline += timedelta(days=1)
+    return deadline.timestamp()
+
+
 @dataclass
 class TrainConfig:
     task: str = "action_value"
@@ -31,11 +69,14 @@ class TrainConfig:
     log_every: int = 100
     eval_every: int = 1_000
     save_every: int = 500
+    time_limit: float | None = None
+    until: str | None = None
     train_dir: str = field(default_factory=lambda: str(settings.train_dir()))
     test_file: str | None = None
     checkpoint: str = field(default_factory=lambda: str(settings.play_checkpoint()))
 
     def __post_init__(self):
+        validate_deadline(self.time_limit, self.until)
         if self.test_file is None:
             test_set = "behavioral_cloning" if self.task == "best_move" else "action_value"
             self.test_file = str(file_for_test_set(test_set))
@@ -266,6 +307,8 @@ def run_training(
         raise ValueError("workers must not be negative")
     if config.task not in TASKS:
         raise ValueError(f"unknown task {config.task!r}, expected one of {TASKS}")
+    validate_deadline(config.time_limit, config.until)
+    deadline = resolve_deadline(config)
 
     if config.task == "action_value":
         shards = find_shards(config.train_dir)
@@ -319,7 +362,8 @@ def run_training(
     window_start = time.perf_counter()
     window_loss = 0.0
     window_steps = 0
-    while step < config.steps:
+    stop = False
+    while step < config.steps and not stop:
         sampler = ShuffledIndices(len(train_data), config.seed + epoch, skip)
         loader = DataLoader(
             train_data,
@@ -360,7 +404,9 @@ def run_training(
                 window_loss = 0.0
                 window_steps = 0
 
-            if config.eval_every and step % config.eval_every == 0 and step < config.steps:
+            reached_deadline = deadline is not None and time.time() >= deadline
+
+            if config.eval_every and step % config.eval_every == 0 and step < config.steps and not reached_deadline:
                 eval_loss, eval_metric = evaluate(net, eval_data, config, device)
                 metric_name = "mae" if config.task == "action_value" else "accuracy"
                 print(f"eval step {step} loss {eval_loss:.4f} {metric_name} {eval_metric:.4f}", flush=True)
@@ -368,7 +414,7 @@ def run_training(
                 window_loss = 0.0
                 window_steps = 0
 
-            if step % config.save_every == 0 or step == config.steps:
+            if step % config.save_every == 0 or step == config.steps or reached_deadline:
                 save_checkpoint(
                     checkpoint_path,
                     net,
@@ -381,7 +427,10 @@ def run_training(
                     samples_seen,
                 )
 
-            if step >= config.steps:
+            if reached_deadline:
+                print(f"deadline reached at step {step}", flush=True)
+            if step >= config.steps or reached_deadline:
+                stop = True
                 break
         epoch += 1
         skip = 0
@@ -395,6 +444,24 @@ def run_training(
     train_data.close()
     test_data.close()
     return {"step": step, "eval_loss": eval_loss, f"eval_{metric_name}": eval_metric}
+
+
+def _positive_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid time limit {value!r}") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("time limit must be a positive number of seconds")
+    return seconds
+
+
+def _until_arg(value: str) -> str:
+    try:
+        parse_until(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+    return value
 
 
 def parse_args(argv=None) -> tuple[ModelConfig, TrainConfig, bool]:
@@ -415,6 +482,21 @@ def parse_args(argv=None) -> tuple[ModelConfig, TrainConfig, bool]:
     parser.add_argument("--log-every", type=int, default=train_defaults.log_every)
     parser.add_argument("--eval-every", type=int, default=train_defaults.eval_every)
     parser.add_argument("--save-every", type=int, default=train_defaults.save_every)
+    deadline_group = parser.add_mutually_exclusive_group()
+    deadline_group.add_argument(
+        "--time-limit",
+        type=_positive_seconds,
+        default=train_defaults.time_limit,
+        metavar="SECONDS",
+        help="stop after the current step once SECONDS have elapsed since training started",
+    )
+    deadline_group.add_argument(
+        "--until",
+        type=_until_arg,
+        default=train_defaults.until,
+        metavar="HH:MM",
+        help="stop after the current step at 24-hour local time HH:MM (next day if already past)",
+    )
     parser.add_argument("--train-dir", default=train_defaults.train_dir)
     parser.add_argument("--test-file", default=None)
     parser.add_argument("--checkpoint", default=train_defaults.checkpoint)
@@ -432,6 +514,8 @@ def parse_args(argv=None) -> tuple[ModelConfig, TrainConfig, bool]:
         log_every=args.log_every,
         eval_every=args.eval_every,
         save_every=args.save_every,
+        time_limit=args.time_limit,
+        until=args.until,
         train_dir=args.train_dir,
         test_file=args.test_file,
         checkpoint=args.checkpoint,
