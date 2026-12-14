@@ -2,6 +2,7 @@ import io
 import math
 import struct
 from dataclasses import asdict
+from datetime import datetime
 
 import chess
 import numpy as np
@@ -9,6 +10,7 @@ import pytest
 import torch
 
 from metis import settings
+from metis import train as train_module
 from metis.model import ActionValueNet, BestMoveNet, ModelConfig, load_net
 from metis.tokenizer import MOVE_TO_ID, tokenize
 from metis.train import (
@@ -20,6 +22,7 @@ from metis.train import (
     find_shards,
     main,
     parse_args,
+    resolve_deadline,
     run_training,
     win_prob_bin,
 )
@@ -262,6 +265,93 @@ def test_best_move_training_and_uci(tiny_best_move_data, monkeypatch):
     uci_main(io.StringIO("uci\nisready\nposition startpos\ngo\nquit\n"), stdout)
     bestmove = next(line.split()[1] for line in stdout.getvalue().splitlines() if line.startswith("bestmove "))
     assert chess.Move.from_uci(bestmove) in chess.Board().legal_moves
+
+
+class FakeTime:
+    def __init__(self, times):
+        self._times = iter(times)
+        self._real_perf_counter = train_module.time.perf_counter
+
+    def time(self):
+        return next(self._times)
+
+    def perf_counter(self):
+        return self._real_perf_counter()
+
+
+def test_deadline_config_validation(tmp_path):
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        TrainConfig(time_limit=10, until="08:00")
+    for bad in (0, -5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="time_limit"):
+            TrainConfig(time_limit=bad)
+    for bad in ("8:00", "24:00", "08:60", "noon"):
+        with pytest.raises(ValueError, match="HH:MM"):
+            TrainConfig(until=bad)
+
+    _, config, _ = parse_args(["--time-limit", "30", "--checkpoint", str(tmp_path / "ckpt.pt")])
+    assert config.time_limit == 30.0
+    assert config.until is None
+    _, config, _ = parse_args(["--until", "08:00", "--checkpoint", str(tmp_path / "ckpt.pt")])
+    assert config.until == "08:00"
+    assert config.time_limit is None
+    for argv in (
+        ["--time-limit", "30", "--until", "08:00"],
+        ["--time-limit", "0"],
+        ["--time-limit", "-1"],
+        ["--time-limit", "nan"],
+        ["--until", "25:00"],
+        ["--until", "bad"],
+    ):
+        with pytest.raises(SystemExit):
+            parse_args(argv)
+
+
+def test_until_deadline_same_day_or_next_day(monkeypatch):
+    expected_same_day = datetime(2026, 1, 2, 8, 0).timestamp()
+    monkeypatch.setattr(train_module, "time", FakeTime([datetime(2026, 1, 2, 7, 0).timestamp()]))
+    assert resolve_deadline(TrainConfig(until="08:00")) == expected_same_day
+
+    expected_next_day = datetime(2026, 1, 3, 8, 0).timestamp()
+    for now in (datetime(2026, 1, 2, 9, 0), datetime(2026, 1, 2, 8, 0)):
+        monkeypatch.setattr(train_module, "time", FakeTime([now.timestamp()]))
+        assert resolve_deadline(TrainConfig(until="08:00")) == expected_next_day
+
+
+def test_time_limit_stops_saves_and_resumes(tiny_data, monkeypatch):
+    tmp_path, train_dir, test_file = tiny_data
+    model_config = ModelConfig(dim=8, layers=1, heads=2, bins=8)
+    checkpoint_path = tmp_path / "ckpt" / "metis.pt"
+    monkeypatch.setattr(train_module, "time", FakeTime([0.0, 1.0, 2.0]))
+    config = tiny_config(tmp_path, train_dir, test_file, steps=5, save_every=5, time_limit=2.0)
+    metrics = run_training(model_config, config, torch.device("cpu"))
+    assert metrics["step"] == 2
+    assert math.isfinite(metrics["eval_loss"])
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    assert checkpoint["step"] == 2
+    assert checkpoint["samples_seen"] == 4
+
+    monkeypatch.setattr(train_module, "time", FakeTime([0.0, 1.0, 2.0]))
+    resumed_config = tiny_config(tmp_path, train_dir, test_file, steps=5, save_every=5, time_limit=1.5)
+    resumed = run_training(model_config, resumed_config, torch.device("cpu"))
+    assert resumed["step"] == 4
+    assert math.isfinite(resumed["eval_loss"])
+    resumed_checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    assert resumed_checkpoint["step"] == 4
+    assert resumed_checkpoint["samples_seen"] == 8
+
+
+def test_until_stops_training(tiny_data, monkeypatch):
+    tmp_path, train_dir, test_file = tiny_data
+    model_config = ModelConfig(dim=8, layers=1, heads=2, bins=8)
+    base = datetime(2026, 1, 2, 7, 59).timestamp()
+    monkeypatch.setattr(train_module, "time", FakeTime([base, base + 30, base + 90]))
+    config = tiny_config(tmp_path, train_dir, test_file, steps=5, save_every=5, until="08:00")
+    metrics = run_training(model_config, config, torch.device("cpu"))
+    assert metrics["step"] == 2
+    checkpoint = torch.load(tmp_path / "ckpt" / "metis.pt", map_location="cpu", weights_only=True)
+    assert checkpoint["step"] == 2
+    assert checkpoint["samples_seen"] == 4
 
 
 def test_main_requires_cuda(monkeypatch):
