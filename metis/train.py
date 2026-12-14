@@ -1,4 +1,4 @@
-"""Train the action-value network on ChessBench action-value data."""
+"""Train the action-value or best-move network on ChessBench data."""
 
 import argparse
 import subprocess
@@ -12,13 +12,16 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, Sampler, Subset
 
 from metis import settings
-from metis.bag import BagReader, decode_action_value, file_for_test_set
-from metis.model import ActionValueNet, ModelConfig
+from metis.bag import BagReader, decode_action_value, decode_behavioral_cloning, file_for_test_set
+from metis.model import ActionValueNet, BestMoveNet, ModelConfig, build_net
 from metis.tokenizer import MOVE_TO_ID, tokenize
+
+TASKS = ("action_value", "best_move")
 
 
 @dataclass
 class TrainConfig:
+    task: str = "action_value"
     batch_size: int = 256
     learning_rate: float = 1e-3
     steps: int = 10_000
@@ -29,8 +32,13 @@ class TrainConfig:
     eval_every: int = 1_000
     save_every: int = 500
     train_dir: str = field(default_factory=lambda: str(settings.train_dir()))
-    test_file: str = field(default_factory=lambda: str(file_for_test_set("action_value")))
+    test_file: str | None = None
     checkpoint: str = field(default_factory=lambda: str(settings.play_checkpoint()))
+
+    def __post_init__(self):
+        if self.test_file is None:
+            test_set = "behavioral_cloning" if self.task == "best_move" else "action_value"
+            self.test_file = str(file_for_test_set(test_set))
 
 
 def win_prob_bin(prob: float, bins: int) -> int:
@@ -53,14 +61,13 @@ class ShuffledIndices(Sampler):
         return len(self._order) - self._skip
 
 
-class ActionValueDataset(Dataset):
-    """Random access to decoded records across action-value .bag shards."""
+class BagDataset(Dataset):
+    """Random access to decoded records across one or more .bag files."""
 
-    def __init__(self, shard_paths: list[str | Path], bins: int):
-        self._paths = [Path(path) for path in shard_paths]
+    def __init__(self, paths: list[str | Path]):
+        self._paths = [Path(path) for path in paths]
         if not self._paths:
             raise ValueError("at least one .bag file is needed")
-        self._bins = bins
         self._readers: dict[int, BagReader] = {}
         counts = []
         for path in self._paths:
@@ -85,21 +92,44 @@ class ActionValueDataset(Dataset):
     def __setstate__(self, state):
         self.__dict__.update(state)
 
-    def __getitem__(self, index: int):
+    def _record(self, index: int) -> tuple[Path, int, bytes]:
         if not 0 <= index < len(self):
             raise IndexError(f"record {index} out of range for {len(self)} records")
         shard = int(np.searchsorted(self._ends, index, side="right"))
         start = int(self._ends[shard - 1]) if shard else 0
         local_index = index - start
-        fen, move, prob = decode_action_value(self._reader(shard)[local_index])
-        if move not in MOVE_TO_ID:
-            raise ValueError(f"{self._paths[shard]}: move {move!r} at record {local_index} is unknown")
-        return tokenize(fen), MOVE_TO_ID[move], win_prob_bin(prob, self._bins), np.float32(prob)
+        return self._paths[shard], local_index, self._reader(shard)[local_index]
 
     def close(self) -> None:
         for reader in self._readers.values():
             reader.close()
         self._readers.clear()
+
+
+class ActionValueDataset(BagDataset):
+    """Random access to action-value .bag shards."""
+
+    def __init__(self, shard_paths: list[str | Path], bins: int):
+        super().__init__(shard_paths)
+        self._bins = bins
+
+    def __getitem__(self, index: int):
+        path, local_index, record = self._record(index)
+        fen, move, prob = decode_action_value(record)
+        if move not in MOVE_TO_ID:
+            raise ValueError(f"{path}: move {move!r} at record {local_index} is unknown")
+        return tokenize(fen), MOVE_TO_ID[move], win_prob_bin(prob, self._bins), np.float32(prob)
+
+
+class BestMoveDataset(BagDataset):
+    """Random access to behavioral-cloning .bag files."""
+
+    def __getitem__(self, index: int):
+        path, local_index, record = self._record(index)
+        fen, move = decode_behavioral_cloning(record)
+        if move not in MOVE_TO_ID:
+            raise ValueError(f"{path}: move {move!r} at record {local_index} is unknown")
+        return tokenize(fen), MOVE_TO_ID[move]
 
 
 def find_shards(directory: str | Path) -> list[Path]:
@@ -108,6 +138,14 @@ def find_shards(directory: str | Path) -> list[Path]:
     if not shards:
         raise FileNotFoundError(f"no action_value-*.bag shards found in {directory}")
     return shards
+
+
+def find_best_move_file(directory: str | Path) -> Path:
+    """The behavioral-cloning training .bag file in directory."""
+    path = Path(directory) / "behavioral_cloning_data.bag"
+    if not path.exists():
+        raise FileNotFoundError(f"no behavioral_cloning_data.bag found in {directory}")
+    return path
 
 
 def git_state(repo_root: Path = settings.REPO_ROOT) -> tuple[str, bool]:
@@ -136,7 +174,7 @@ def git_state(repo_root: Path = settings.REPO_ROOT) -> tuple[str, bool]:
 
 def save_checkpoint(
     path: Path,
-    net: ActionValueNet,
+    net: ActionValueNet | BestMoveNet,
     optimizer: torch.optim.Optimizer,
     model_config: ModelConfig,
     config: TrainConfig,
@@ -148,6 +186,7 @@ def save_checkpoint(
     """Write a checkpoint that UCI can play and training can resume from."""
     commit, dirty = git_state()
     payload = {
+        "arch": net.arch,
         "config": asdict(model_config),
         "state_dict": net.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
@@ -169,12 +208,12 @@ def save_checkpoint(
 
 
 def evaluate(
-    net: ActionValueNet,
+    net: ActionValueNet | BestMoveNet,
     dataset: Dataset,
     config: TrainConfig,
     device: torch.device,
 ) -> tuple[float, float]:
-    """Return cross-entropy loss and win-probability MAE over dataset."""
+    """Return cross-entropy loss and win-probability MAE or top-1 accuracy over dataset."""
     loader = DataLoader(
         dataset,
         batch_size=config.batch_size,
@@ -186,21 +225,30 @@ def evaluate(
     was_training = net.training
     net.eval()
     total_loss = 0.0
-    total_error = 0.0
+    total_metric = 0.0
     count = 0
     with torch.inference_mode():
-        for tokens, moves, bins, probs in loader:
-            tokens = tokens.long().to(device, non_blocking=True)
-            moves = moves.to(device, non_blocking=True)
-            bins = bins.to(device, non_blocking=True)
-            logits = net(tokens, moves)
-            loss = criterion(logits, bins)
-            expected = logits.softmax(-1) @ net.bin_centres
-            total_loss += loss.item() * len(bins)
-            total_error += (expected - probs.to(device)).abs().sum().item()
-            count += len(bins)
+        for batch in loader:
+            if config.task == "action_value":
+                tokens, moves, targets, probs = batch
+                tokens = tokens.long().to(device, non_blocking=True)
+                moves = moves.to(device, non_blocking=True)
+                targets = targets.to(device, non_blocking=True)
+                logits = net(tokens, moves)
+                loss = criterion(logits, targets)
+                expected = logits.softmax(-1) @ net.bin_centres
+                total_metric += (expected - probs.to(device)).abs().sum().item()
+            else:
+                tokens, moves = batch
+                tokens = tokens.long().to(device, non_blocking=True)
+                moves = moves.to(device, non_blocking=True)
+                logits = net(tokens)
+                loss = criterion(logits, moves)
+                total_metric += (logits.argmax(-1) == moves).sum().item()
+            total_loss += loss.item() * len(moves)
+            count += len(moves)
     net.train(was_training)
-    return total_loss / count, total_error / count
+    return total_loss / count, total_metric / count
 
 
 def run_training(
@@ -216,17 +264,26 @@ def run_training(
         raise ValueError("eval_every must not be negative")
     if config.workers < 0:
         raise ValueError("workers must not be negative")
+    if config.task not in TASKS:
+        raise ValueError(f"unknown task {config.task!r}, expected one of {TASKS}")
 
-    shards = find_shards(config.train_dir)
-    train_data = ActionValueDataset(shards, model_config.bins)
+    if config.task == "action_value":
+        shards = find_shards(config.train_dir)
+        train_data = ActionValueDataset(shards, model_config.bins)
+    else:
+        shards = [find_best_move_file(config.train_dir)]
+        train_data = BestMoveDataset(shards)
     if len(train_data) < config.batch_size:
         raise ValueError(f"training data has {len(train_data)} records, fewer than batch size {config.batch_size}")
     test_file = Path(config.test_file)
-    test_data = ActionValueDataset([test_file], model_config.bins)
+    if config.task == "action_value":
+        test_data = ActionValueDataset([test_file], model_config.bins)
+    else:
+        test_data = BestMoveDataset([test_file])
     eval_data = Subset(test_data, range(min(config.eval_records, len(test_data))))
 
     torch.manual_seed(config.seed)
-    net = ActionValueNet(model_config).to(device)
+    net = build_net(config.task, model_config).to(device)
     optimizer = torch.optim.AdamW(net.parameters(), lr=config.learning_rate)
     criterion = nn.CrossEntropyLoss()
     checkpoint_path = Path(config.checkpoint)
@@ -235,6 +292,11 @@ def run_training(
 
     if checkpoint_path.exists() and not fresh:
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+        checkpoint_arch = checkpoint.get("arch", ActionValueNet.arch)
+        if checkpoint_arch != net.arch:
+            raise ValueError(
+                f"{checkpoint_path} holds a {checkpoint_arch} model, not {net.arch}; use --fresh to start a new run"
+            )
         if checkpoint["config"] != asdict(model_config):
             raise ValueError(
                 f"{checkpoint_path} has model config {checkpoint['config']}, "
@@ -267,17 +329,23 @@ def run_training(
             drop_last=True,
             pin_memory=device.type == "cuda",
         )
-        for tokens, moves, bins, _ in loader:
+        for batch in loader:
+            if config.task == "action_value":
+                tokens, moves, targets, _ = batch
+                moves = moves.long().to(device, non_blocking=True)
+            else:
+                tokens, moves = batch
+                targets = moves
             tokens = tokens.long().to(device, non_blocking=True)
-            moves = moves.to(device, non_blocking=True)
-            bins = bins.to(device, non_blocking=True)
+            targets = targets.long().to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=torch.bfloat16):
-                loss = criterion(net(tokens, moves), bins)
+                logits = net(tokens, moves) if config.task == "action_value" else net(tokens)
+                loss = criterion(logits, targets)
             loss.backward()
             optimizer.step()
             step += 1
-            samples_seen += len(bins)
+            samples_seen += len(targets)
             window_loss += loss.item()
             window_steps += 1
 
@@ -293,8 +361,9 @@ def run_training(
                 window_steps = 0
 
             if config.eval_every and step % config.eval_every == 0 and step < config.steps:
-                eval_loss, eval_mae = evaluate(net, eval_data, config, device)
-                print(f"eval step {step} loss {eval_loss:.4f} mae {eval_mae:.4f}", flush=True)
+                eval_loss, eval_metric = evaluate(net, eval_data, config, device)
+                metric_name = "mae" if config.task == "action_value" else "accuracy"
+                print(f"eval step {step} loss {eval_loss:.4f} {metric_name} {eval_metric:.4f}", flush=True)
                 window_start = time.perf_counter()
                 window_loss = 0.0
                 window_steps = 0
@@ -317,20 +386,22 @@ def run_training(
         epoch += 1
         skip = 0
 
-    eval_loss, eval_mae = evaluate(net, eval_data, config, device)
-    print(f"eval step {step} loss {eval_loss:.4f} mae {eval_mae:.4f}", flush=True)
+    eval_loss, eval_metric = evaluate(net, eval_data, config, device)
+    metric_name = "mae" if config.task == "action_value" else "accuracy"
+    print(f"eval step {step} loss {eval_loss:.4f} {metric_name} {eval_metric:.4f}", flush=True)
     if device.type == "cuda":
         peak_gb = torch.cuda.max_memory_allocated(device) / 2**30
         print(f"peak GPU memory {peak_gb:.2f} GiB", flush=True)
     train_data.close()
     test_data.close()
-    return {"step": step, "eval_loss": eval_loss, "eval_mae": eval_mae}
+    return {"step": step, "eval_loss": eval_loss, f"eval_{metric_name}": eval_metric}
 
 
 def parse_args(argv=None) -> tuple[ModelConfig, TrainConfig, bool]:
     model_defaults = ModelConfig()
     train_defaults = TrainConfig()
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--task", choices=TASKS, default=train_defaults.task)
     parser.add_argument("--dim", type=int, default=model_defaults.dim)
     parser.add_argument("--layers", type=int, default=model_defaults.layers)
     parser.add_argument("--heads", type=int, default=model_defaults.heads)
@@ -345,12 +416,13 @@ def parse_args(argv=None) -> tuple[ModelConfig, TrainConfig, bool]:
     parser.add_argument("--eval-every", type=int, default=train_defaults.eval_every)
     parser.add_argument("--save-every", type=int, default=train_defaults.save_every)
     parser.add_argument("--train-dir", default=train_defaults.train_dir)
-    parser.add_argument("--test-file", default=train_defaults.test_file)
+    parser.add_argument("--test-file", default=None)
     parser.add_argument("--checkpoint", default=train_defaults.checkpoint)
     parser.add_argument("--fresh", action="store_true", help="ignore an existing checkpoint")
     args = parser.parse_args(argv)
     model_config = ModelConfig(dim=args.dim, layers=args.layers, heads=args.heads, bins=args.bins)
     config = TrainConfig(
+        task=args.task,
         batch_size=args.batch_size,
         learning_rate=args.learning_rate,
         steps=args.steps,
