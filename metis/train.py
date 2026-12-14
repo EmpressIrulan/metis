@@ -1,0 +1,378 @@
+"""Train the action-value network on ChessBench action-value data."""
+
+import argparse
+import subprocess
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, Dataset, Sampler, Subset
+
+from metis import settings
+from metis.bag import BagReader, decode_action_value, file_for_test_set
+from metis.model import ActionValueNet, ModelConfig
+from metis.tokenizer import MOVE_TO_ID, tokenize
+
+
+@dataclass
+class TrainConfig:
+    batch_size: int = 256
+    learning_rate: float = 1e-3
+    steps: int = 10_000
+    seed: int = 0
+    workers: int = 4
+    eval_records: int = 10_000
+    log_every: int = 100
+    eval_every: int = 1_000
+    save_every: int = 500
+    train_dir: str = field(default_factory=lambda: str(settings.train_dir()))
+    test_file: str = field(default_factory=lambda: str(file_for_test_set("action_value")))
+    checkpoint: str = field(default_factory=lambda: str(settings.play_checkpoint()))
+
+
+def win_prob_bin(prob: float, bins: int) -> int:
+    """Index of the equal-width win-probability bin containing prob."""
+    return min(max(int(prob * bins), 0), bins - 1)
+
+
+class ShuffledIndices(Sampler):
+    """A seeded shuffle of range(total), optionally skipping a prefix to resume."""
+
+    def __init__(self, total: int, seed: int, skip: int = 0):
+        self._order = np.random.default_rng(seed).permutation(total)
+        self._skip = skip
+
+    def __iter__(self):
+        for i in range(self._skip, len(self._order)):
+            yield int(self._order[i])
+
+    def __len__(self) -> int:
+        return len(self._order) - self._skip
+
+
+class ActionValueDataset(Dataset):
+    """Random access to decoded records across action-value .bag shards."""
+
+    def __init__(self, shard_paths: list[str | Path], bins: int):
+        self._paths = [Path(path) for path in shard_paths]
+        if not self._paths:
+            raise ValueError("at least one .bag file is needed")
+        self._bins = bins
+        self._readers: dict[int, BagReader] = {}
+        counts = []
+        for path in self._paths:
+            with BagReader(path) as bag:
+                counts.append(len(bag))
+        self._ends = np.cumsum(counts, dtype=np.int64)
+
+    def __len__(self) -> int:
+        return int(self._ends[-1])
+
+    def _reader(self, shard: int) -> BagReader:
+        if shard not in self._readers:
+            self._readers[shard] = BagReader(self._paths[shard])
+        return self._readers[shard]
+
+    def __getstate__(self):
+        # DataLoader workers open their own mmap; cached readers cannot be pickled.
+        state = self.__dict__.copy()
+        state["_readers"] = {}
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+    def __getitem__(self, index: int):
+        if not 0 <= index < len(self):
+            raise IndexError(f"record {index} out of range for {len(self)} records")
+        shard = int(np.searchsorted(self._ends, index, side="right"))
+        start = int(self._ends[shard - 1]) if shard else 0
+        local_index = index - start
+        fen, move, prob = decode_action_value(self._reader(shard)[local_index])
+        if move not in MOVE_TO_ID:
+            raise ValueError(f"{self._paths[shard]}: move {move!r} at record {local_index} is unknown")
+        return tokenize(fen), MOVE_TO_ID[move], win_prob_bin(prob, self._bins), np.float32(prob)
+
+    def close(self) -> None:
+        for reader in self._readers.values():
+            reader.close()
+        self._readers.clear()
+
+
+def find_shards(directory: str | Path) -> list[Path]:
+    """All action-value training shards in directory, sorted by name."""
+    shards = sorted(Path(directory).glob("action_value-*.bag"))
+    if not shards:
+        raise FileNotFoundError(f"no action_value-*.bag shards found in {directory}")
+    return shards
+
+
+def git_state(repo_root: Path = settings.REPO_ROOT) -> tuple[str, bool]:
+    """Return the current git commit and whether the working tree has changes."""
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        dirty = bool(
+            subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown", True
+    return commit, dirty
+
+
+def save_checkpoint(
+    path: Path,
+    net: ActionValueNet,
+    optimizer: torch.optim.Optimizer,
+    model_config: ModelConfig,
+    config: TrainConfig,
+    shards: list[Path],
+    test_file: Path,
+    step: int,
+    samples_seen: int,
+) -> None:
+    """Write a checkpoint that UCI can play and training can resume from."""
+    commit, dirty = git_state()
+    payload = {
+        "config": asdict(model_config),
+        "state_dict": net.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "step": step,
+        "samples_seen": samples_seen,
+        "git_commit": commit,
+        "git_dirty": dirty,
+        "settings": {
+            "model": asdict(model_config),
+            "train": asdict(config),
+            "train_shards": [str(path) for path in shards],
+            "test_file": str(test_file),
+        },
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp)
+    tmp.replace(path)
+
+
+def evaluate(
+    net: ActionValueNet,
+    dataset: Dataset,
+    config: TrainConfig,
+    device: torch.device,
+) -> tuple[float, float]:
+    """Return cross-entropy loss and win-probability MAE over dataset."""
+    loader = DataLoader(
+        dataset,
+        batch_size=config.batch_size,
+        shuffle=False,
+        num_workers=config.workers,
+        pin_memory=device.type == "cuda",
+    )
+    criterion = nn.CrossEntropyLoss()
+    was_training = net.training
+    net.eval()
+    total_loss = 0.0
+    total_error = 0.0
+    count = 0
+    with torch.inference_mode():
+        for tokens, moves, bins, probs in loader:
+            tokens = tokens.long().to(device, non_blocking=True)
+            moves = moves.to(device, non_blocking=True)
+            bins = bins.to(device, non_blocking=True)
+            logits = net(tokens, moves)
+            loss = criterion(logits, bins)
+            expected = logits.softmax(-1) @ net.bin_centres
+            total_loss += loss.item() * len(bins)
+            total_error += (expected - probs.to(device)).abs().sum().item()
+            count += len(bins)
+    net.train(was_training)
+    return total_loss / count, total_error / count
+
+
+def run_training(
+    model_config: ModelConfig,
+    config: TrainConfig,
+    device: torch.device,
+    fresh: bool = False,
+) -> dict[str, float]:
+    for name in ("batch_size", "steps", "eval_records", "log_every", "save_every"):
+        if getattr(config, name) < 1:
+            raise ValueError(f"{name} must be at least 1")
+    if config.eval_every < 0:
+        raise ValueError("eval_every must not be negative")
+    if config.workers < 0:
+        raise ValueError("workers must not be negative")
+
+    shards = find_shards(config.train_dir)
+    train_data = ActionValueDataset(shards, model_config.bins)
+    if len(train_data) < config.batch_size:
+        raise ValueError(f"training data has {len(train_data)} records, fewer than batch size {config.batch_size}")
+    test_file = Path(config.test_file)
+    test_data = ActionValueDataset([test_file], model_config.bins)
+    eval_data = Subset(test_data, range(min(config.eval_records, len(test_data))))
+
+    torch.manual_seed(config.seed)
+    net = ActionValueNet(model_config).to(device)
+    optimizer = torch.optim.AdamW(net.parameters(), lr=config.learning_rate)
+    criterion = nn.CrossEntropyLoss()
+    checkpoint_path = Path(config.checkpoint)
+    step = 0
+    samples_seen = 0
+
+    if checkpoint_path.exists() and not fresh:
+        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+        if checkpoint["config"] != asdict(model_config):
+            raise ValueError(
+                f"{checkpoint_path} has model config {checkpoint['config']}, "
+                f"not {asdict(model_config)}; use --fresh to start a new run"
+            )
+        net.load_state_dict(checkpoint["state_dict"])
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        step = int(checkpoint["step"])
+        samples_seen = int(checkpoint["samples_seen"])
+        print(f"resumed from {checkpoint_path} at step {step}", flush=True)
+    else:
+        print(f"starting new run from {', '.join(str(path) for path in shards)}", flush=True)
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    net.train()
+    epoch = samples_seen // len(train_data)
+    skip = samples_seen % len(train_data)
+    window_start = time.perf_counter()
+    window_loss = 0.0
+    window_steps = 0
+    while step < config.steps:
+        sampler = ShuffledIndices(len(train_data), config.seed + epoch, skip)
+        loader = DataLoader(
+            train_data,
+            batch_size=config.batch_size,
+            sampler=sampler,
+            num_workers=config.workers,
+            drop_last=True,
+            pin_memory=device.type == "cuda",
+        )
+        for tokens, moves, bins, _ in loader:
+            tokens = tokens.long().to(device, non_blocking=True)
+            moves = moves.to(device, non_blocking=True)
+            bins = bins.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device.type, dtype=torch.bfloat16):
+                loss = criterion(net(tokens, moves), bins)
+            loss.backward()
+            optimizer.step()
+            step += 1
+            samples_seen += len(bins)
+            window_loss += loss.item()
+            window_steps += 1
+
+            if step % config.log_every == 0:
+                elapsed = time.perf_counter() - window_start
+                print(
+                    f"step {step}/{config.steps} loss {window_loss / window_steps:.4f} "
+                    f"{window_steps * config.batch_size / elapsed:.0f} pos/s",
+                    flush=True,
+                )
+                window_start = time.perf_counter()
+                window_loss = 0.0
+                window_steps = 0
+
+            if config.eval_every and step % config.eval_every == 0 and step < config.steps:
+                eval_loss, eval_mae = evaluate(net, eval_data, config, device)
+                print(f"eval step {step} loss {eval_loss:.4f} mae {eval_mae:.4f}", flush=True)
+                window_start = time.perf_counter()
+                window_loss = 0.0
+                window_steps = 0
+
+            if step % config.save_every == 0 or step == config.steps:
+                save_checkpoint(
+                    checkpoint_path,
+                    net,
+                    optimizer,
+                    model_config,
+                    config,
+                    shards,
+                    test_file,
+                    step,
+                    samples_seen,
+                )
+
+            if step >= config.steps:
+                break
+        epoch += 1
+        skip = 0
+
+    eval_loss, eval_mae = evaluate(net, eval_data, config, device)
+    print(f"eval step {step} loss {eval_loss:.4f} mae {eval_mae:.4f}", flush=True)
+    if device.type == "cuda":
+        peak_gb = torch.cuda.max_memory_allocated(device) / 2**30
+        print(f"peak GPU memory {peak_gb:.2f} GiB", flush=True)
+    train_data.close()
+    test_data.close()
+    return {"step": step, "eval_loss": eval_loss, "eval_mae": eval_mae}
+
+
+def parse_args(argv=None) -> tuple[ModelConfig, TrainConfig, bool]:
+    model_defaults = ModelConfig()
+    train_defaults = TrainConfig()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dim", type=int, default=model_defaults.dim)
+    parser.add_argument("--layers", type=int, default=model_defaults.layers)
+    parser.add_argument("--heads", type=int, default=model_defaults.heads)
+    parser.add_argument("--bins", type=int, default=model_defaults.bins)
+    parser.add_argument("--batch-size", type=int, default=train_defaults.batch_size)
+    parser.add_argument("--learning-rate", type=float, default=train_defaults.learning_rate)
+    parser.add_argument("--steps", type=int, default=train_defaults.steps)
+    parser.add_argument("--seed", type=int, default=train_defaults.seed)
+    parser.add_argument("--workers", type=int, default=train_defaults.workers)
+    parser.add_argument("--eval-records", type=int, default=train_defaults.eval_records)
+    parser.add_argument("--log-every", type=int, default=train_defaults.log_every)
+    parser.add_argument("--eval-every", type=int, default=train_defaults.eval_every)
+    parser.add_argument("--save-every", type=int, default=train_defaults.save_every)
+    parser.add_argument("--train-dir", default=train_defaults.train_dir)
+    parser.add_argument("--test-file", default=train_defaults.test_file)
+    parser.add_argument("--checkpoint", default=train_defaults.checkpoint)
+    parser.add_argument("--fresh", action="store_true", help="ignore an existing checkpoint")
+    args = parser.parse_args(argv)
+    model_config = ModelConfig(dim=args.dim, layers=args.layers, heads=args.heads, bins=args.bins)
+    config = TrainConfig(
+        batch_size=args.batch_size,
+        learning_rate=args.learning_rate,
+        steps=args.steps,
+        seed=args.seed,
+        workers=args.workers,
+        eval_records=args.eval_records,
+        log_every=args.log_every,
+        eval_every=args.eval_every,
+        save_every=args.save_every,
+        train_dir=args.train_dir,
+        test_file=args.test_file,
+        checkpoint=args.checkpoint,
+    )
+    return model_config, config, args.fresh
+
+
+def main(argv=None) -> None:
+    model_config, config, fresh = parse_args(argv)
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is not available; metis.train requires a GPU")
+    run_training(model_config, config, torch.device("cuda"), fresh=fresh)
+
+
+if __name__ == "__main__":
+    main()

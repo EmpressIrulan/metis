@@ -11,6 +11,11 @@ def data_dir() -> Path:
     return Path(os.environ.get("METIS_DATA_DIR", REPO_ROOT.parent / "chess-data"))
 
 
+def train_dir() -> Path:
+    """ChessBench training shard folder. Set METIS_TRAIN_DIR to override <data_dir>/deepmind/train."""
+    return Path(os.environ.get("METIS_TRAIN_DIR", data_dir() / "deepmind" / "train"))
+
+
 def checkpoint_dir() -> Path:
     """Checkpoint folder. Set METIS_CHECKPOINT_DIR to override ../checkpoints."""
     return Path(os.environ.get("METIS_CHECKPOINT_DIR", REPO_ROOT.parent / "checkpoints"))
