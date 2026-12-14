@@ -21,6 +21,21 @@ def checkpoint_dir() -> Path:
     return Path(os.environ.get("METIS_CHECKPOINT_DIR", REPO_ROOT.parent / "checkpoints"))
 
 
+def tools_dir() -> Path:
+    """Tools folder. Set METIS_TOOLS_DIR to override ../tools."""
+    return Path(os.environ.get("METIS_TOOLS_DIR", REPO_ROOT.parent / "tools"))
+
+
+def cutechess_cli() -> Path:
+    """cutechess-cli binary. Set METIS_CUTECHESS_CLI to override <tools_dir>/cutechess-cli."""
+    return Path(os.environ.get("METIS_CUTECHESS_CLI", tools_dir() / "cutechess-cli"))
+
+
+def stockfish_path() -> Path:
+    """Stockfish binary. Set METIS_STOCKFISH to override <tools_dir>/stockfish."""
+    return Path(os.environ.get("METIS_STOCKFISH", tools_dir() / "stockfish"))
+
+
 def play_checkpoint() -> Path:
     """Weights the engine plays with. Set METIS_CHECKPOINT to override <checkpoint_dir>/metis.pt.
 
