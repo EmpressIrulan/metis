@@ -13,6 +13,15 @@ def _device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def _triggers_repetition_draw(board: chess.Board, move: chess.Move) -> bool:
+    """Whether pushing move immediately allows a threefold claim or causes fivefold repetition."""
+    board.push(move)
+    try:
+        return board.is_fivefold_repetition() or board.can_claim_threefold_repetition()
+    finally:
+        board.pop()
+
+
 def choose_move(
     net: ActionValueNet | BestMoveNet, board: chess.Board, device: torch.device
 ) -> chess.Move | None:
@@ -29,6 +38,12 @@ def choose_move(
         else:
             # One batch keeps the whole move list on the GPU in a single forward pass.
             scores = net.win_probs(tokens.repeat(len(moves), 1), move_ids)
+            # DeepMind's searchless_chess workaround: cap moves that immediately
+            # repeat the position at a draw's 0.5 win probability. BestMoveNet's
+            # scores are unnormalised logits, not win probabilities, so it is skipped.
+            for i, move in enumerate(moves):
+                if _triggers_repetition_draw(board, move):
+                    scores[i] = scores[i].clamp(max=0.5)
     return moves[int(scores.argmax())]
 
 

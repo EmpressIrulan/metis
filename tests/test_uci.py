@@ -1,12 +1,27 @@
 import io
 
 import chess
+import torch
 
-from metis.uci import main
+from metis.tokenizer import MOVE_TO_ID
+from metis.uci import choose_move, main
 
 MIDDLEGAME_FEN = "r1bqkb1r/ppp2p1p/2np1np1/4pP2/4P3/2NP4/PPP3PP/R1BQKBNR w KQkq e6 0 6"
 PROMOTION_FEN = "8/P7/8/8/8/8/8/k6K w - - 0 1"
 CHECKMATE_FEN = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3"
+REPETITION_HISTORY = ["g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1"]
+
+
+class FakeActionValueNet:
+    def __init__(self, scores):
+        self.scores = {MOVE_TO_ID[uci]: score for uci, score in scores.items()}
+
+    def win_probs(self, board_tokens, move_ids):
+        return torch.tensor(
+            [self.scores.get(int(move_id), 0.0) for move_id in move_ids],
+            dtype=torch.float32,
+            device=move_ids.device,
+        )
 
 
 def run(*commands):
@@ -53,3 +68,20 @@ def test_promotion_move_is_legal():
 
 def test_checkmate_has_no_move():
     assert bestmove(run(f"position fen {CHECKMATE_FEN}", "go", "quit")) == "0000"
+
+
+def test_action_value_avoids_immediate_threefold_repetition():
+    board = chess.Board()
+    for uci in REPETITION_HISTORY:
+        board.push_uci(uci)
+    repeating = chess.Move.from_uci("f6g8")
+    board.push(repeating)
+    assert board.can_claim_threefold_repetition()
+    board.pop()
+    fen = board.fen()
+
+    net = FakeActionValueNet({"f6g8": 0.9, "e7e5": 0.7})
+    move = choose_move(net, board, torch.device("cpu"))
+    assert move == chess.Move.from_uci("e7e5")
+    assert board.fen() == fen
+    assert len(board.move_stack) == len(REPETITION_HISTORY)
